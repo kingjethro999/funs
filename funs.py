@@ -1,0 +1,380 @@
+#!/usr/bin/env python3
+"""F.U.N.S. — Fast, Universal, Native, Secure.
+
+A tiny agentic harness, atomic-commit helper, env doctor, terminal game
+and localhost web toy in a single stdlib-only Python file.
+
+No dependencies, no install barrier: copy this file anywhere and run
+
+    python3 funs.py            # interactive menu
+    python3 funs.py doctor     # index this machine (secrets never printed)
+    python3 funs.py commit . -m "feat(x): one atomic change"
+    python3 funs.py web        # Pocket Universe on 127.0.0.1:8765
+
+Works on Linux, macOS and Windows with Python 3.10+.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import platform
+import re
+import shutil
+import subprocess
+import sys
+import webbrowser
+from pathlib import Path
+
+__version__ = "0.1.0"
+
+TOOLCHAINS = [
+    "git", "gh", "python3", "python", "rustc", "cargo", "go", "node",
+    "deno", "bun", "java", "javac", "dotnet", "gcc", "g++", "clang",
+    "codex", "claude", "opencode",
+]
+
+# Env var *names* we know how to use. Values are never printed anywhere.
+LLM_ENV_KEYS = [
+    "FUN_API_KEY", "OPENAI_API_KEY", "CODEX_GATEWAY_API_KEY",
+    "FREE_LLM_API_KEY", "ANTHROPIC_API_KEY",
+]
+
+
+# ---------------------------------------------------------------------------
+# Safety helpers (shared by every command)
+# ---------------------------------------------------------------------------
+
+_SECRET_PATTERNS = [
+    (re.compile(r"sk-[A-Za-z0-9_\-]{8,}"), "sk-***"),
+    (re.compile(r"gh[pousr]_[A-Za-z0-9]{8,}"), "gh***"),
+    (re.compile(r"AKIA[0-9A-Z]{16}"), "AKIA***"),
+    (re.compile(r"(?i)\bBearer\s+\S+"), "Bearer ***"),
+    (re.compile(r"(?im)^([A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*\s*[:=]\s*)\S+"), r"\1***"),
+]
+
+
+def redact(text: str) -> str:
+    """Strip anything that looks like a secret from text before showing it."""
+    if not text:
+        return text
+    for pattern, replacement in _SECRET_PATTERNS:
+        text = pattern.sub(replacement, text)
+    return text
+
+
+def safe_path(workspace: Path, raw: str) -> Path:
+    """Resolve `raw` inside `workspace`; refuse anything escaping it."""
+    root = workspace.resolve()
+    target = Path(raw)
+    target = target.resolve() if target.is_absolute() else (root / target).resolve()
+    if target != root and root not in target.parents:
+        raise ValueError(f"path escapes the workspace: {raw!r}")
+    return target
+
+
+def run_cmd(argv: list[str], cwd: Path | None = None, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        argv, cwd=str(cwd) if cwd else None,
+        capture_output=True, text=True, timeout=timeout, check=False,
+    )
+
+
+def ask(prompt: str) -> bool:
+    """Yes/no prompt. Defaults to No (also on EOF, so scripts stay safe)."""
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+# ---------------------------------------------------------------------------
+# doctor — index this machine: platform, toolchains, env names, repo state
+# ---------------------------------------------------------------------------
+
+def _version_of(name: str, path: str) -> str:
+    try:
+        p = run_cmd([name, "--version"], timeout=5)
+        out = (p.stdout or p.stderr or "").strip().splitlines()
+        return redact(out[0])[:120] if out else ""
+    except Exception:
+        return ""
+
+
+def doctor_data() -> dict:
+    toolchains = {}
+    for name in TOOLCHAINS:
+        path = shutil.which(name)
+        toolchains[name] = {
+            "found": bool(path),
+            "path": path or "",
+            "version": _version_of(name, path) if path else "",
+        }
+
+    repo = None
+    top = run_cmd(["git", "rev-parse", "--show-toplevel"], timeout=10)
+    if top.returncode == 0:
+        root = top.stdout.strip()
+        branch = run_cmd(["git", "branch", "--show-current"], cwd=Path(root))
+        status = run_cmd(["git", "status", "--porcelain"], cwd=Path(root))
+        last = run_cmd(["git", "log", "-1", "--oneline"], cwd=Path(root))
+        dirty = [ln for ln in status.stdout.splitlines() if ln.strip()]
+        repo = {
+            "root": root,
+            "branch": branch.stdout.strip(),
+            "dirty_files": len(dirty),
+            "last_commit": redact(last.stdout.strip()),
+        }
+
+    return {
+        "funs": __version__,
+        "platform": {
+            "os": platform.system(),
+            "release": platform.release(),
+            "machine": platform.machine(),
+            "python": platform.python_version(),
+            "executable": sys.executable,
+        },
+        "toolchains": toolchains,
+        "llm_env": {name: bool(os.environ.get(name)) for name in LLM_ENV_KEYS},
+        "api_key_env_names": sorted(
+            n for n in os.environ if n.endswith("_API_KEY") and os.environ.get(n)
+        ),
+        "repo": repo,
+    }
+
+
+def cmd_doctor(as_json: bool) -> int:
+    data = doctor_data()
+    if as_json:
+        print(json.dumps(data, indent=2))
+        return 0
+    p = data["platform"]
+    print(f"F.U.N.S. doctor  (funs {__version__})")
+    print(f"  platform : {p['os']} {p['release']} ({p['machine']})")
+    print(f"  python   : {p['python']}  {p['executable']}")
+    print("  toolchains:")
+    for name, t in data["toolchains"].items():
+        mark = "ok " if t["found"] else "-- "
+        ver = f"  {t['version']}" if t["version"] else ""
+        print(f"    [{mark}] {name:<10} {t['path']}{ver}")
+    configured = [n for n, v in data["llm_env"].items() if v]
+    print(f"  llm env keys configured (values hidden): {', '.join(configured) or 'none'}")
+    print(f"  *_API_KEY env names present: {', '.join(data['api_key_env_names']) or 'none'}")
+    r = data["repo"]
+    if r:
+        print(f"  repo     : {r['root']}  branch={r['branch']}  dirty={r['dirty_files']}")
+        print(f"  last     : {r['last_commit']}")
+    else:
+        print("  repo     : not inside a git repository")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# atomic commit — stage exactly what you name, commit exactly that, nothing else
+# ---------------------------------------------------------------------------
+
+def is_secret_path(raw: str) -> bool:
+    name = Path(raw).name
+    if name == ".env.example" or name.endswith(".example"):
+        return False
+    if name == ".env" or name.startswith(".env."):
+        return True
+    if name.endswith((".pem", ".key", ".p12")):
+        return True
+    return name in ("id_rsa", "id_ed25519", "credentials", ".credentials")
+
+
+def atomic_commit(paths, message, workspace: Path, *, yes=False, dry_run=False,
+                  allow_secrets=False, confirm=None) -> dict:
+    """Commit only `paths` as one atomic change. Returns a summary dict."""
+    if not message or not message.strip():
+        raise ValueError("commit message is empty")
+    if not paths:
+        raise ValueError("no paths given")
+    if confirm is None:
+        confirm = ask
+
+    secrets = [p for p in paths if is_secret_path(p)]
+    if secrets and not allow_secrets:
+        raise ValueError(
+            "refusing to commit likely-secret file(s): " + ", ".join(secrets)
+            + "  (pass --allow-secrets if you really mean this)"
+        )
+    for p in paths:
+        safe_path(workspace, p)  # raises if a path escapes the workspace
+
+    inside = run_cmd(["git", "rev-parse", "--is-inside-work-tree"], cwd=workspace)
+    if inside.returncode != 0:
+        raise ValueError("not inside a git repository")
+
+    already = run_cmd(["git", "diff", "--cached", "--name-only"], cwd=workspace)
+    if already.stdout.strip():
+        raise ValueError(
+            "the index already has staged changes. Commit or unstage them first — "
+            "atomic means one change at a time."
+        )
+
+    run_cmd(["git", "add", "--", *paths], cwd=workspace)
+    staged = run_cmd(["git", "diff", "--cached", "--name-only"], cwd=workspace)
+    files = [ln for ln in staged.stdout.splitlines() if ln.strip()]
+    if not files:
+        raise ValueError("nothing changed in those paths")
+
+    stat = run_cmd(["git", "diff", "--cached", "--stat"], cwd=workspace)
+
+    def unstage():
+        run_cmd(["git", "reset", "-q", "--", *[f for f in files]], cwd=workspace)
+
+    if dry_run:
+        unstage()
+        return {"committed": False, "dry_run": True, "files": files,
+                "message": message, "stat": redact(stat.stdout.strip())}
+
+    print(redact(stat.stdout.rstrip()))
+    if not yes and not confirm(f"Commit {len(files)} file(s) as: {message!r}? [y/N] "):
+        unstage()
+        return {"committed": False, "aborted": True, "files": files, "message": message}
+
+    p = run_cmd(["git", "commit", "-q", "-m", message], cwd=workspace)
+    if p.returncode != 0:
+        raise RuntimeError(redact((p.stderr or p.stdout).strip()))
+    head = run_cmd(["git", "log", "-1", "--oneline"], cwd=workspace)
+    return {"committed": True, "files": files, "message": message,
+            "commit": redact(head.stdout.strip())}
+
+
+def cmd_commit(args) -> int:
+    workspace = Path.cwd()
+    try:
+        result = atomic_commit(
+            args.paths, args.message, workspace,
+            yes=args.yes, dry_run=args.dry_run, allow_secrets=args.allow_secrets,
+        )
+    except (ValueError, RuntimeError) as exc:
+        print(f"commit: {exc}", file=sys.stderr)
+        return 2
+    if result["committed"]:
+        print(f"committed {result['commit']}")
+    elif result.get("dry_run"):
+        print("dry run — would commit:")
+        for f in result["files"]:
+            print(f"  {f}")
+        print(result.get("stat", ""))
+    else:
+        print("aborted (nothing committed)")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# web — Pocket Universe on localhost only
+# ---------------------------------------------------------------------------
+
+FALLBACK_HTML = """<!DOCTYPE html><meta charset="utf-8">
+<title>F.U.N.S.</title><body style="font-family:system-ui;background:#05060f;color:#fff;padding:2rem">
+<h1>F.U.N.S.</h1><p>Run <code>python3 funs.py web</code> from the funs checkout
+to serve the Pocket Universe game.</p></body>"""
+
+
+def cmd_web(port: int, open_browser: bool) -> int:
+    from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
+
+    root = Path(__file__).resolve().parent
+    has_game = (root / "index.html").exists()
+
+    class Handler(SimpleHTTPRequestHandler):
+        def do_GET(self):
+            if self.path in ("/", "") and not has_game:
+                body = FALLBACK_HTML.encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "text/html; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            super().do_GET()
+
+        def log_message(self, *a):  # quiet
+            pass
+
+    server = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    url = f"http://127.0.0.1:{port}/"
+    print(f"F.U.N.S. web serving {root} at {url}  (Ctrl+C to stop)")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nstopped")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# Interactive menu + entry point
+# ---------------------------------------------------------------------------
+
+def interactive_menu() -> int:
+    while True:
+        print("\nF.U.N.S. — Fast · Universal · Native · Secure")
+        print("  1  doctor   index this machine")
+        print("  2  commit   one atomic git commit")
+        print("  3  web      Pocket Universe game (localhost)")
+        print("  0  quit")
+        try:
+            choice = input("choose: ").strip()
+        except EOFError:
+            return 0
+        if choice in ("0", "q", ""):
+            return 0
+        elif choice == "1":
+            cmd_doctor(False)
+        elif choice == "2":
+            raw = input("paths (comma separated): ").strip()
+            paths = [p.strip() for p in raw.split(",") if p.strip()]
+            msg = input("commit message: ").strip()
+            if paths and msg:
+                atomic_commit(paths, msg, Path.cwd())
+        elif choice == "3":
+            cmd_web(8765, True)
+        else:
+            print("unknown choice")
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="funs",
+        description="F.U.N.S. — a tiny universal agentic harness + games (stdlib only).",
+    )
+    sub = parser.add_subparsers(dest="command")
+
+    p_doc = sub.add_parser("doctor", help="index platform, toolchains, env names, repo")
+    p_doc.add_argument("--json", action="store_true", help="machine-readable output")
+
+    p_com = sub.add_parser("commit", help="stage only the named paths and commit just those")
+    p_com.add_argument("paths", nargs="+", help="one logical change: files to commit")
+    p_com.add_argument("-m", "--message", required=True, help="conventional commit message")
+    p_com.add_argument("-y", "--yes", action="store_true", help="skip the confirmation prompt")
+    p_com.add_argument("--dry-run", action="store_true", help="show what would be committed")
+    p_com.add_argument("--allow-secrets", action="store_true",
+                       help="allow .env/key files (otherwise refused)")
+
+    p_web = sub.add_parser("web", help="serve the Pocket Universe game on localhost")
+    p_web.add_argument("--port", type=int, default=8765)
+    p_web.add_argument("--open", action="store_true", help="open the browser")
+    return parser
+
+
+def main(argv=None) -> int:
+    args = build_parser().parse_args(argv)
+    if args.command == "doctor":
+        return cmd_doctor(args.json)
+    if args.command == "commit":
+        return cmd_commit(args)
+    if args.command == "web":
+        return cmd_web(args.port, args.open)
+    return interactive_menu()
+
+
+if __name__ == "__main__":
+    sys.exit(main())
