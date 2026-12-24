@@ -687,6 +687,404 @@ def cmd_game(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# fps — a small raycaster FPS (Wolfenstein-style DDA engine) in pure Python.
+# cast_ray is a standalone pure function so the engine core is testable on
+# any OS without a terminal; the terminal shells are as thin as Snake's.
+# ---------------------------------------------------------------------------
+
+import math
+
+FPS_FOV = math.radians(66)
+FPS_MAPS = [
+    [
+        "####################",
+        "#P....#......o.....#",
+        "#.##..#..##..####..#",
+        "#..#.....#..#......#",
+        "#..#####.#..#.####.#",
+        "#......o.#..#....o.#",
+        "####.###.#..####.#.#",
+        "#....#...#.....#.#.#",
+        "#.M..#.#######.#.#.#",
+        "#....#.....o...#.#X#",
+        "#.####..#####..#...#",
+        "#......M.......#...#",
+        "####################",
+    ],
+    [
+        "########################",
+        "#P.....#.......#.......#",
+        "#.####.#..o....#.#####.#",
+        "#.#....#.#####.#.#...o.#",
+        "#.#.##.#.....#.#.#.###.#",
+        "#...#..#####.#...#.#...#",
+        "#####.#####.#####.#.#.#",
+        "#o....#...#.....#.#.#.#",
+        "#.#####.#.#####.#...#.#",
+        "#.#.....#.....#.....#X#",
+        "#.#.#####.#####.#####.#",
+        "#.#.#...#.#...#.#.....#",
+        "#M#.#.#.#.#.#.#.#.###.#",
+        "#...#...o...#...#...M.#",
+        "########################",
+    ],
+    [
+        "############################",
+        "#P........#..........#.....#",
+        "#.######..#.########.#.###.#",
+        "#.#....#..#........#.#...#.#",
+        "#.#.##.#..########.#.#.#.#.#",
+        "#...#..#..#......o.#...#.#.#",
+        "#####..#..#.########.###.#.#",
+        "#o.....#..#........#...#.#X#",
+        "#.########.########.#.#.###",
+        "#........#........#.#.#...#",
+        "#.########..######.#.#.###.#",
+        "#.#......o.#....M..#...#...#",
+        "#.#.####.#.#.########.#.#.#",
+        "#...#....#.#........#.#.#.#",
+        "#####.####.########.#...#.#",
+        "#M..........o.......#.###.#",
+        "############################",
+    ],
+]
+
+SOLID_CHARS = set("#D")
+
+
+def solid_at(grid, x, y):
+    if y < 0 or y >= len(grid) or x < 0 or x >= len(grid[y]):
+        return True
+    return grid[y][x] in SOLID_CHARS
+
+
+def cast_ray(grid, px, py, rdx, rdy, dirx, diry):
+    """DDA raycast. Returns (perpendicular_distance, side, cell_x, cell_y)."""
+    mapx, mapy = int(px), int(py)
+    ddx = abs(1.0 / rdx) if rdx != 0 else float("inf")
+    ddy = abs(1.0 / rdy) if rdy != 0 else float("inf")
+    stepx = -1 if rdx < 0 else 1
+    stepy = -1 if rdy < 0 else 1
+    sdx = (px - mapx) * ddx if rdx < 0 else (mapx + 1 - px) * ddx
+    sdy = (py - mapy) * ddy if rdy < 0 else (mapy + 1 - py) * ddy
+    side = 0
+    for _ in range(256):
+        if sdx < sdy:
+            sdx += ddx; mapx += stepx; side = 0
+        else:
+            sdy += ddy; mapy += stepy; side = 1
+        if solid_at(grid, mapx, mapy):
+            break
+    else:
+        return float("inf"), side, mapx, mapy
+    # t is the ray parameter at the hit; perpendicular distance = t * (ray.dir)
+    t = (sdx - ddx) if side == 0 else (sdy - ddy)
+    perp = t * (rdx * dirx + rdy * diry)
+    return max(perp, 0.0), side, mapx, mapy
+
+
+def can_stand(grid, x, y, radius=0.22):
+    for cx in (x - radius, x + radius):
+        for cy in (y - radius, y + radius):
+            if solid_at(grid, int(cx), int(cy)):
+                return False
+    return True
+
+
+def has_los(grid, x1, y1, x2, y2):
+    dx, dy = x2 - x1, y2 - y1
+    dist = math.hypot(dx, dy)
+    if dist < 1e-9:
+        return True
+    ux, uy = dx / dist, dy / dist
+    perp, _, _, _ = cast_ray(grid, x1, y1, ux, uy, ux, uy)
+    return perp >= dist - 0.05
+
+
+def _norm_angle(a):
+    while a > math.pi:
+        a -= 2 * math.pi
+    while a < -math.pi:
+        a += 2 * math.pi
+    return a
+
+
+def parse_level(lines):
+    width = max(len(r) for r in lines)
+    grid, start, exit_pos, orbs, enemies = [], (1.5, 1.5), None, [], []
+    for y, row in enumerate(lines):
+        row = row.ljust(width, "#")
+        out = []
+        for x, ch in enumerate(row):
+            if ch == "P":
+                start = (x + 0.5, y + 0.5); out.append(" ")
+            elif ch == "X":
+                exit_pos = (x, y); out.append("X")
+            elif ch == "o":
+                orbs.append((x + 0.5, y + 0.5)); out.append(" ")
+            elif ch == "M":
+                enemies.append({"x": x + 0.5, "y": y + 0.5, "hp": 2, "cool": 0.0})
+                out.append(" ")
+            else:
+                out.append(ch)
+        grid.append("".join(out))
+    return grid, start, exit_pos, orbs, enemies
+
+
+class RaycastGame:
+    def __init__(self, level=0):
+        self.score = 0
+        self.hp = 100
+        self.dead = False
+        self.won = False
+        self.fire_cool = 0.0
+        self.load_level(level)
+
+    def load_level(self, level):
+        self.level = level
+        self.grid, (sx, sy), self.exit_pos, self.orbs, self.enemies = \
+            parse_level(FPS_MAPS[level % len(FPS_MAPS)])
+        self.total_orbs = len(self.orbs)
+        self.px, self.py = sx, sy
+        self.angle = 0.0  # facing east
+
+    @property
+    def dirv(self):
+        return math.cos(self.angle), math.sin(self.angle)
+
+    @property
+    def rightv(self):
+        dx, dy = self.dirv
+        return -dy, dx
+
+    def try_move(self, x, y, dx, dy, radius=0.22):
+        nx = x + dx
+        if can_stand(self.grid, nx, y, radius):
+            x = nx
+        ny = y + dy
+        if can_stand(self.grid, x, ny, radius):
+            y = ny
+        return x, y
+
+    def fire(self):
+        if self.fire_cool > 0 or self.dead or self.won:
+            return None
+        self.fire_cool = 0.35
+        best, best_dist = None, 14.0
+        for e in self.enemies:
+            dx, dy = e["x"] - self.px, e["y"] - self.py
+            dist = math.hypot(dx, dy)
+            if dist > best_dist:
+                continue
+            diff = abs(_norm_angle(math.atan2(dy, dx) - self.angle))
+            if diff < 0.09 and has_los(self.grid, self.px, self.py, e["x"], e["y"]):
+                best, best_dist = e, dist
+        if best is None:
+            return None
+        best["hp"] -= 1
+        if best["hp"] <= 0:
+            self.enemies.remove(best)
+            self.score += 50
+        return best
+
+    def step(self, dt, forward=0.0, strafe=0.0, turn=0.0):
+        if self.dead or self.won:
+            return
+        self.fire_cool = max(0.0, self.fire_cool - dt)
+        self.angle += turn * 2.6 * dt
+        dx, dy = self.dirv
+        rx, ry = self.rightv
+        mx = (dx * forward + rx * strafe) * 3.0 * dt
+        my = (dy * forward + ry * strafe) * 3.0 * dt
+        self.px, self.py = self.try_move(self.px, self.py, mx, my)
+
+        for e in list(self.enemies):
+            e["cool"] = max(0.0, e["cool"] - dt)
+            ex, ey = e["x"] - self.px, e["y"] - self.py
+            dist = math.hypot(ex, ey)
+            if dist < 10 and has_los(self.grid, e["x"], e["y"], self.px, self.py) and dist > 0.01:
+                vx = -ex / dist * 1.15 * dt
+                vy = -ey / dist * 1.15 * dt
+                e["x"], e["y"] = self.try_move(e["x"], e["y"], vx, vy, radius=0.18)
+                dist = math.hypot(e["x"] - self.px, e["y"] - self.py)
+            if dist < 0.85 and e["cool"] <= 0:
+                e["cool"] = 1.2
+                self.hp -= 12
+                if self.hp <= 0:
+                    self.hp = 0
+                    self.dead = True
+        before = len(self.orbs)
+        self.orbs = [(ox, oy) for (ox, oy) in self.orbs
+                     if math.hypot(ox - self.px, oy - self.py) >= 0.6]
+        self.score += (before - len(self.orbs)) * 25
+        if self.exit_pos is not None and not self.orbs:
+            if (int(self.px), int(self.py)) == self.exit_pos:
+                if self.level + 1 >= len(FPS_MAPS):
+                    self.won = True
+                else:
+                    self.score += 100
+                    self.load_level(self.level + 1)
+                    self.hp = min(100, self.hp + 25)
+
+
+def render_fps_frame(game: RaycastGame, width=100, height=30) -> str:
+    grid = game.grid
+    dirx, diry = game.dirv
+    rx, ry = game.rightv
+    plane = math.tan(FPS_FOV / 2)
+    buf = []
+    for row in range(height):
+        buf.append([" "] * width if row < height // 2 else [","] * width)
+    ramp = " .:-=+*#%@"
+    for x in range(width):
+        camx = 2 * x / width - 1
+        rdx = dirx + rx * plane * camx
+        rdy = diry + ry * plane * camx
+        perp, side, _, _ = cast_ray(grid, game.px, game.py, rdx, rdy, dirx, diry)
+        if math.isinf(perp):
+            continue
+        wall_h = int(height * 0.95 / max(perp, 0.15))
+        top = max(0, (height - wall_h) // 2)
+        bot = min(height, top + wall_h)
+        idx = max(1, min(9, int(11 - perp * 1.1) - (1 if side else 0)))
+        ch = ramp[idx]
+        for row in range(top, bot):
+            buf[row][x] = ch
+
+    def draw_sprite(wx, wy, ch, scale=0.8):
+        dx, dy = wx - game.px, wy - game.py
+        dist = math.hypot(dx, dy)
+        if dist < 0.05:
+            return
+        diff = _norm_angle(math.atan2(dy, dx) - game.angle)
+        if abs(diff) > FPS_FOV / 2 + 0.25:
+            return
+        if not has_los(grid, game.px, game.py, wx, wy):
+            return
+        sx = int(width / 2 * (1 + math.tan(diff) / plane))
+        size = max(1, int(height * scale / max(dist, 0.3)))
+        half_w, half_h = max(1, size // 4), max(1, size // 2)
+        for yy in range(max(0, height // 2 - half_h), min(height, height // 2 + half_h)):
+            for xx in range(max(0, sx - half_w), min(width, sx + half_w)):
+                buf[yy][xx] = ch
+
+    for ox, oy in game.orbs:
+        draw_sprite(ox, oy, "o", 0.45)
+    if game.exit_pos is not None:
+        draw_sprite(game.exit_pos[0] + 0.5, game.exit_pos[1] + 0.5,
+                    "E" if not game.orbs else "e", 0.9)
+    for e in game.enemies:
+        draw_sprite(e["x"], e["y"], "M", 0.85)
+
+    # minimap overlay (top-right) when there is room
+    mh, mw = len(grid), len(grid[0])
+    if width >= mw + 12 and height >= mh + 4:
+        ox0, oy0 = width - mw - 2, 1
+        for y in range(mh):
+            for x in range(mw):
+                buf[oy0 + y][ox0 + x] = "#" if solid_at(grid, x, y) and grid[y][x] in SOLID_CHARS else " "
+        for ox, oy in game.orbs:
+            buf[oy0 + int(oy)][ox0 + int(ox)] = "o"
+        if game.exit_pos is not None:
+            buf[oy0 + game.exit_pos[1]][ox0 + game.exit_pos[0]] = "E"
+        for e in game.enemies:
+            buf[oy0 + int(e["y"])][ox0 + int(e["x"])] = "M"
+        buf[oy0 + int(game.py)][ox0 + int(game.px)] = "P"
+
+    hud = (f" RAYCASTER  level={game.level + 1}/{len(FPS_MAPS)}  hp={game.hp}  "
+           f"score={game.score}  orbs={len(game.orbs)}  "
+           f"exit={'OPEN' if not game.orbs else 'locked'}   "
+           f"WASD move, arrows/E turn, SPACE fire, q quit")
+    lines = [hud[:width].ljust(width)]
+    lines += ["".join(r) for r in buf]
+    if game.dead:
+        lines.append(" YOU DIED — press q, run `funs fps` to try again")
+    elif game.won:
+        lines.append(f" YOU ESCAPED ALL LEVELS — final score {game.score}")
+    return "\r\n".join(lines)
+
+
+def _fps_unix(game: RaycastGame, width, height) -> int:
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout
+    try:
+        tty.setcbreak(fd)
+        out.write("\x1b[?25l\x1b[2J")
+        out.flush()
+        while not game.dead and not game.won:
+            ready, _, _ = select.select([sys.stdin], [], [], 0.05)
+            if ready:
+                data = os.read(fd, 32).decode("utf-8", "ignore")
+                low = data.lower()
+                if "q" in low and "\x1b" not in data:
+                    break
+                if " " in data:
+                    game.fire()
+                # discrete taps (terminal auto-repeat = held movement)
+                turn = 0.0
+                if "e" in low or "\x1b[C" in data: turn += 1
+                if "\x1b[D" in data: turn -= 1
+                fwd = (1 if "w" in low or "\x1b[A" in low else 0) - (1 if "s" in low or "\x1b[B" in low else 0)
+                strafe = (1 if "d" in low else 0) - (1 if "a" in low else 0)
+                game.step(0.055, forward=fwd, strafe=strafe, turn=turn)
+            else:
+                game.step(0.05)
+            out.write("\x1b[H" + render_fps_frame(game, width, height))
+            out.flush()
+        out.write("\x1b[H" + render_fps_frame(game, width, height) + "\r\n")
+        out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\x1b[?25h")
+        out.flush()
+    return 0
+
+
+def _fps_windows(game: RaycastGame, width, height) -> int:
+    import msvcrt
+
+    while not game.dead and not game.won:
+        turn = fwd = strafe = 0.0
+        if msvcrt.kbhit():
+            ch = msvcrt.getwch().lower()
+            if ch == "q":
+                return 0
+            if ch == " ":
+                game.fire()
+            elif ch == "w": fwd = 1
+            elif ch == "s": fwd = -1
+            elif ch == "a": strafe = -1
+            elif ch == "d": strafe = 1
+            elif ch == "e": turn = 1
+        game.step(0.055, forward=fwd, strafe=strafe, turn=turn)
+        print("\x1b[2J\x1b[H" + render_fps_frame(game, width, height).replace("\r\n", "\n"),
+              end="", flush=True)
+        time.sleep(0.03)
+    print()
+    return 0
+
+
+def cmd_fps(args) -> int:
+    if not sys.stdin.isatty():
+        print("fps needs a real terminal — run it interactively (not piped).")
+        return 2
+    width, height = args.width, args.height
+    if width <= 0 or height <= 0:
+        size = shutil.get_terminal_size((100, 32))
+        width = width or min(120, max(60, size.columns - 2))
+        height = height or min(38, max(20, size.lines - 3))
+    game = RaycastGame()
+    if sys.platform.startswith("win"):
+        return _fps_windows(game, width, height)
+    return _fps_unix(game, width, height)
+
+
+# ---------------------------------------------------------------------------
 # Interactive menu + entry point
 # ---------------------------------------------------------------------------
 
@@ -697,7 +1095,8 @@ def interactive_menu() -> int:
         print("  2  agent    confirmed tool loop (bring your own endpoint)")
         print("  3  commit   one atomic git commit")
         print("  4  game     terminal Snake")
-        print("  5  web      Pocket Universe game (localhost)")
+        print("  5  fps      raycast FPS (levels, enemies, minimap)")
+        print("  6  web      Pocket Universe game (localhost)")
         print("  0  quit")
         try:
             choice = input("choose: ").strip()
@@ -726,6 +1125,11 @@ def interactive_menu() -> int:
                 height = 18
             cmd_game(_G())
         elif choice == "5":
+            class _F:
+                width = 0
+                height = 0
+            cmd_fps(_F())
+        elif choice == "6":
             cmd_web(8765, True)
         else:
             print("unknown choice")
@@ -759,6 +1163,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_game.add_argument("--width", type=int, default=36)
     p_game.add_argument("--height", type=int, default=18)
 
+    p_fps = sub.add_parser("fps", help="play the raycast FPS (WASD + arrows + space)")
+    p_fps.add_argument("--width", type=int, default=0, help="terminal columns (0 = auto)")
+    p_fps.add_argument("--height", type=int, default=0, help="terminal rows (0 = auto)")
+
     p_web = sub.add_parser("web", help="serve the Pocket Universe game on localhost")
     p_web.add_argument("--port", type=int, default=8765)
     p_web.add_argument("--open", action="store_true", help="open the browser")
@@ -775,6 +1183,8 @@ def main(argv=None) -> int:
         return cmd_commit(args)
     if args.command == "game":
         return cmd_game(args)
+    if args.command == "fps":
+        return cmd_fps(args)
     if args.command == "web":
         return cmd_web(args.port, args.open)
     return interactive_menu()
