@@ -64,14 +64,16 @@ python3 funs.py doctor
 Or install the `funs` command (still zero runtime dependencies):
 
 ```sh
-pip install -e .     # from a checkout, or:
+./install.sh         # Linux/macOS: puts a `funs` shim in ~/.local/bin
+                     # (Windows PowerShell: .\install.ps1; undo: --uninstall / -Uninstall)
+pip install -e .     # alternative, from a checkout, or:
 pip install git+https://github.com/kingjethro999/funs.git
 funs doctor
 ```
 
-Requires Python 3.10+. Windows, macOS and Linux all work; there are no shell
-scripts, no compiled binaries and no OS-specific code paths except terminal
-Snake's key reading (`termios` on Unix, `msvcrt` on Windows).
+Requires Python 3.10+. Windows, macOS and Linux all work; there is no build
+step and no compiled binary — the only OS-specific code is terminal key
+reading (`termios` on Unix, `msvcrt` on Windows).
 
 ## Quickstart
 
