@@ -1,0 +1,490 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="theme-color" content="#05060f">
+<title>Pocket Universe — fun, fast, universal</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  html, body { height: 100%; overflow: hidden; }
+  body {
+    background: #05060f;
+    color: #fff;
+    font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    -webkit-user-select: none; user-select: none;
+    -webkit-tap-highlight-color: transparent;
+  }
+  #space { position: fixed; inset: 0; display: block; touch-action: none; cursor: crosshair; }
+
+  header {
+    position: fixed; top: 16px; left: 20px; pointer-events: none; z-index: 2;
+  }
+  header h1 {
+    font-size: clamp(20px, 3.5vw, 30px); font-weight: 800; letter-spacing: .04em;
+    background: linear-gradient(90deg, #ffd166, #ef476f, #118ab2, #06d6a0);
+    -webkit-background-clip: text; background-clip: text; color: transparent;
+  }
+  header p { font-size: 13px; opacity: .65; margin-top: 2px; }
+  #stats {
+    font-family: ui-monospace, "SF Mono", Menlo, monospace;
+    font-size: 12px; opacity: .55; margin-top: 6px;
+  }
+
+  .hint {
+    position: fixed; top: 16px; right: 20px; z-index: 2; pointer-events: none;
+    font-size: 12px; line-height: 1.7; text-align: right; opacity: .6;
+    background: rgba(255,255,255,.06); border: 1px solid rgba(255,255,255,.1);
+    padding: 8px 14px; border-radius: 14px; backdrop-filter: blur(8px);
+  }
+  @media (max-width: 640px) { .hint { display: none; } }
+
+  .toolbar {
+    position: fixed; bottom: 16px; left: 50%; transform: translateX(-50%); z-index: 3;
+    display: flex; align-items: center; gap: 6px; flex-wrap: wrap; justify-content: center;
+    max-width: calc(100vw - 24px);
+    background: rgba(18,18,32,.72); border: 1px solid rgba(255,255,255,.14);
+    border-radius: 999px; padding: 8px 10px; backdrop-filter: blur(12px);
+    box-shadow: 0 10px 40px rgba(0,0,0,.5);
+  }
+  .toolbar button {
+    font: inherit; font-size: 13px; font-weight: 600; color: #fff;
+    background: rgba(255,255,255,.09); border: 1px solid rgba(255,255,255,.12);
+    padding: 8px 14px; border-radius: 999px; cursor: pointer;
+    transition: background .15s, transform .1s; white-space: nowrap;
+  }
+  .toolbar button:hover { background: rgba(255,255,255,.2); }
+  .toolbar button:active { transform: scale(.95); }
+  .toolbar button:focus-visible { outline: 2px solid #ffd166; outline-offset: 2px; }
+  .toolbar button.off { opacity: .5; }
+  .gravity { display: flex; align-items: center; gap: 6px; font-size: 12px; opacity: .9; padding: 0 6px; }
+  .gravity input { width: 90px; accent-color: #ffd166; cursor: pointer; }
+  @media (max-width: 640px) { .gravity input { width: 60px; } }
+</style>
+</head>
+<body>
+
+<canvas id="space"></canvas>
+
+<header>
+  <h1>POCKET UNIVERSE</h1>
+  <p>Fun, fast &amp; universal — one file, works anywhere, even offline.</p>
+  <div id="stats">…</div>
+</header>
+
+<div class="hint">
+  Drag empty space → fling a new planet<br>
+  Drag a planet → throw it<br>
+  B big bang · S solar · C clear · Space pause
+</div>
+
+<nav class="toolbar" aria-label="Universe controls">
+  <button id="btnBang" type="button">💥 Big Bang</button>
+  <button id="btnSolar" type="button">☀️ Solar System</button>
+  <button id="btnPause" type="button" aria-pressed="false">⏸ Pause</button>
+  <button id="btnTrails" type="button" aria-pressed="true">✨ Trails</button>
+  <button id="btnClear" type="button">🧹 Clear</button>
+  <label class="gravity">Gravity
+    <input id="gravityRange" type="range" min="0" max="200" value="100" aria-label="Gravity strength">
+    <span id="gravityVal">100%</span>
+  </label>
+</nav>
+
+<script>
+"use strict";
+
+const canvas = document.getElementById("space");
+const ctx = canvas.getContext("2d");
+const statsEl = document.getElementById("stats");
+
+const COLORS = ["#ffd166", "#06d6a0", "#4cc9f0", "#ef476f", "#9b5de5", "#f15bb5", "#00f5d4", "#fee440", "#ff9770"];
+const MAX_BODIES = 140;
+const MAX_PARTICLES = 600;
+const PAIR_G = 25;        // planet-to-planet gravity strength
+const SUN_MU = 3400;      // sun gravity: tuned so orbits look right at screen scale
+
+let W = 0, H = 0;
+let bodies = [], particles = [], rings = [], stars = [];
+let paused = false, trailsOn = true, gravityScale = 1;
+let drag = null;          // {type:'spawn'|'grab', ...}
+let frame = 0, fps = 60, lastFpsT = performance.now(), fpsFrames = 0;
+let bgGradient = null;
+
+const sun = { x: 0, y: 0, r: 26 };
+
+function rand(a, b) { return a + Math.random() * (b - a); }
+function pick(arr) { return arr[(Math.random() * arr.length) | 0]; }
+function massOf(b) { return b.r * b.r * 0.1; }
+
+function resize() {
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const oldX = sun.x, oldY = sun.y;
+  W = window.innerWidth; H = window.innerHeight;
+  canvas.width = Math.round(W * dpr); canvas.height = Math.round(H * dpr);
+  canvas.style.width = W + "px"; canvas.style.height = H + "px";
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  sun.x = W / 2; sun.y = H / 2;
+  if (oldX) { // keep the universe centred when the window moves/resizes
+    const dx = sun.x - oldX, dy = sun.y - oldY;
+    for (const b of bodies) { b.x += dx; b.y += dy; b.trail.length = 0; }
+    for (const p of particles) { p.x += dx; p.y += dy; }
+  }
+
+  bgGradient = ctx.createRadialGradient(W / 2, H / 2, 0, W / 2, H / 2, Math.max(W, H) * 0.75);
+  bgGradient.addColorStop(0, "#10102a");
+  bgGradient.addColorStop(0.55, "#08081a");
+  bgGradient.addColorStop(1, "#05060f");
+
+  if (!stars.length) {
+    for (let i = 0; i < 160; i++) {
+      stars.push({ x: Math.random(), y: Math.random(), r: rand(0.5, 1.8), p: rand(0, Math.PI * 2) });
+    }
+  }
+}
+window.addEventListener("resize", resize);
+
+function spawn(x, y, vx, vy, r, color) {
+  bodies.push({ x, y, vx, vy, r, color: color || pick(COLORS), trail: [], dead: false });
+  if (bodies.length > MAX_BODIES) bodies.shift();
+}
+
+function burst(x, y, color, n, speed) {
+  for (let i = 0; i < n; i++) {
+    const a = rand(0, Math.PI * 2), s = rand(0.3, 1) * (speed || 3);
+    particles.push({ x, y, vx: Math.cos(a) * s, vy: Math.sin(a) * s,
+                     life: 1, decay: rand(0.012, 0.03), r: rand(1, 3), color });
+  }
+  if (particles.length > MAX_PARTICLES) particles.splice(0, particles.length - MAX_PARTICLES);
+}
+
+function solarSystem() {
+  bodies = []; particles = []; rings = [];
+  sun.x = W / 2; sun.y = H / 2;
+  const count = 9;
+  for (let i = 0; i < count; i++) {
+    const orbit = 85 + i * 38 + rand(-8, 8);
+    const a = rand(0, Math.PI * 2);
+    const x = sun.x + Math.cos(a) * orbit, y = sun.y + Math.sin(a) * orbit;
+    const v = Math.sqrt(SUN_MU / orbit) * rand(0.94, 1.05); // circular-orbit speed
+    // tangential velocity (counter-clockwise)
+    spawn(x, y, -Math.sin(a) * v, Math.cos(a) * v, rand(6, 15), COLORS[i % COLORS.length]);
+  }
+  burst(sun.x, sun.y, "#ffd166", 30, 4);
+  rings.push({ x: sun.x, y: sun.y, r: 10, vr: 3, alpha: 0.8, color: "#ffd166" });
+}
+
+function bigBang() {
+  bodies = []; particles = []; rings = [];
+  const cx = W / 2, cy = H / 2, spread = Math.min(W, H) * 0.32;
+  for (let i = 0; i < 75; i++) {
+    const a = rand(0, Math.PI * 2), d = rand(10, spread);
+    const x = cx + Math.cos(a) * d, y = cy + Math.sin(a) * d;
+    // mostly tangential velocity so the cloud swirls instead of just exploding
+    const t = rand(-1, 1) * 2.4, out = rand(-0.8, 0.8);
+    spawn(x, y, -Math.sin(a) * t + Math.cos(a) * out, Math.cos(a) * t + Math.sin(a) * out,
+          rand(3, 15));
+  }
+  rings.push({ x: cx, y: cy, r: 20, vr: 5, alpha: 0.9, color: "#ffffff" });
+}
+
+function clearAll() { bodies = []; particles = []; rings = []; }
+
+function step() {
+  if (paused) return;
+  frame++;
+  const mu = SUN_MU * gravityScale;
+
+  // --- gravity: sun (immovable attractor) + pairwise planet gravity ---
+  for (const b of bodies) {
+    const dx = sun.x - b.x, dy = sun.y - b.y;
+    const d2 = dx * dx + dy * dy + 400;
+    const d = Math.sqrt(d2);
+    const f = mu / (d2 * d);
+    b.vx += dx * f; b.vy += dy * f;
+  }
+  for (let i = 0; i < bodies.length; i++) {
+    const a = bodies[i];
+    for (let j = i + 1; j < bodies.length; j++) {
+      const b = bodies[j];
+      const dx = b.x - a.x, dy = b.y - a.y;
+      const d2 = dx * dx + dy * dy + 100;
+      const d = Math.sqrt(d2);
+      const f = PAIR_G * gravityScale / (d2 * d);
+      const fa = f * massOf(b), fb = f * massOf(a);
+      a.vx += dx * fa; a.vy += dy * fa;
+      b.vx -= dx * fb; b.vy -= dy * fb;
+    }
+  }
+
+  // --- integrate + trails ---
+  for (const b of bodies) {
+    if (drag && drag.type === "grab" && drag.body === b) continue; // held by pointer
+    b.x += b.vx; b.y += b.vy;
+    if (trailsOn && frame % 2 === 0) {
+      b.trail.push(b.x, b.y);
+      if (b.trail.length > 72) b.trail.splice(0, 2);
+    } else if (!trailsOn && b.trail.length) b.trail.length = 0;
+
+    // wrap around edges so nothing is ever lost
+    if (b.x < -60) b.x = W + 60; else if (b.x > W + 60) b.x = -60;
+    if (b.y < -60) b.y = H + 60; else if (b.y > H + 60) b.y = -60;
+  }
+
+  // --- collisions: planets merge (momentum conserved), sun absorbs ---
+  for (let i = bodies.length - 1; i >= 0; i--) {
+    const b = bodies[i];
+    if (b.dead) continue;
+    const sdx = sun.x - b.x, sdy = sun.y - b.y;
+    if (sdx * sdx + sdy * sdy < (sun.r + b.r * 0.4) * (sun.r + b.r * 0.4)) {
+      burst(b.x, b.y, b.color, 16, 3);
+      rings.push({ x: sun.x, y: sun.y, r: sun.r + 4, vr: 1.6, alpha: 0.7, color: b.color });
+      b.dead = true;
+      continue;
+    }
+    for (let j = i - 1; j >= 0; j--) {
+      const o = bodies[j];
+      if (o.dead) continue;
+      const dx = o.x - b.x, dy = o.y - b.y;
+      const rr = b.r + o.r;
+      if (dx * dx + dy * dy < rr * rr) {
+        const bb = b.r >= o.r ? b : o, ss = bb === b ? o : b;
+        const m1 = massOf(bb), m2 = massOf(ss), m = m1 + m2;
+        bb.vx = (bb.vx * m1 + ss.vx * m2) / m;
+        bb.vy = (bb.vy * m1 + ss.vy * m2) / m;
+        bb.x = (bb.x * m1 + ss.x * m2) / m;
+        bb.y = (bb.y * m1 + ss.y * m2) / m;
+        bb.r = Math.min(42, Math.sqrt(bb.r * bb.r + ss.r * ss.r));
+        bb.trail.length = 0;
+        burst(ss.x, ss.y, ss.color, Math.round(8 + ss.r), 3.5);
+        ss.dead = true;
+        if (drag && drag.type === "grab" && drag.body === ss) drag = null;
+        break;
+      }
+    }
+  }
+  if (bodies.some(b => b.dead)) bodies = bodies.filter(b => !b.dead);
+
+  // --- particles & rings ---
+  for (let i = particles.length - 1; i >= 0; i--) {
+    const p = particles[i];
+    p.x += p.vx; p.y += p.vy; p.vx *= 0.985; p.vy *= 0.985; p.life -= p.decay;
+    if (p.life <= 0) particles.splice(i, 1);
+  }
+  for (let i = rings.length - 1; i >= 0; i--) {
+    const r = rings[i];
+    r.r += r.vr; r.alpha -= 0.02;
+    if (r.alpha <= 0) rings.splice(i, 1);
+  }
+}
+
+function draw(now) {
+  ctx.fillStyle = bgGradient;
+  ctx.fillRect(0, 0, W, H);
+
+  // starfield (twinkling)
+  ctx.fillStyle = "#ffffff";
+  for (const s of stars) {
+    ctx.globalAlpha = 0.15 + 0.55 * Math.abs(Math.sin(now * 0.0006 + s.p));
+    ctx.beginPath(); ctx.arc(s.x * W, s.y * H, s.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // trails
+  if (trailsOn) {
+    ctx.lineCap = "round";
+    for (const b of bodies) {
+      if (b.trail.length < 4) continue;
+      ctx.strokeStyle = b.color;
+      ctx.globalAlpha = 0.35;
+      ctx.lineWidth = Math.max(1, b.r * 0.4);
+      ctx.beginPath();
+      ctx.moveTo(b.trail[0], b.trail[1]);
+      for (let i = 2; i < b.trail.length; i += 2) ctx.lineTo(b.trail[i], b.trail[i + 1]);
+      ctx.lineTo(b.x, b.y);
+      ctx.stroke();
+    }
+    ctx.globalAlpha = 1;
+  }
+
+  // sun glow + core (pulsing)
+  const pulse = 1 + Math.sin(now * 0.002) * 0.06;
+  const glowR = sun.r * 4 * pulse;
+  let g = ctx.createRadialGradient(sun.x, sun.y, 0, sun.x, sun.y, glowR);
+  g.addColorStop(0, "rgba(255,190,60,0.55)");
+  g.addColorStop(0.4, "rgba(255,140,40,0.18)");
+  g.addColorStop(1, "rgba(255,120,30,0)");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(sun.x, sun.y, glowR, 0, Math.PI * 2); ctx.fill();
+  g = ctx.createRadialGradient(sun.x - sun.r * 0.3, sun.y - sun.r * 0.3, 0, sun.x, sun.y, sun.r * pulse);
+  g.addColorStop(0, "#fff7d6");
+  g.addColorStop(0.55, "#ffd166");
+  g.addColorStop(1, "#ff8c1a");
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(sun.x, sun.y, sun.r * pulse, 0, Math.PI * 2); ctx.fill();
+
+  // planets
+  for (const b of bodies) {
+    ctx.fillStyle = b.color;
+    ctx.beginPath(); ctx.arc(b.x, b.y, b.r, 0, Math.PI * 2); ctx.fill();
+    ctx.fillStyle = "rgba(255,255,255,0.35)";
+    ctx.beginPath(); ctx.arc(b.x - b.r * 0.35, b.y - b.r * 0.35, b.r * 0.32, 0, Math.PI * 2); ctx.fill();
+  }
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life);
+    ctx.fillStyle = p.color;
+    ctx.beginPath(); ctx.arc(p.x, p.y, p.r, 0, Math.PI * 2); ctx.fill();
+  }
+  ctx.globalAlpha = 1;
+
+  // shockwave rings
+  for (const r of rings) {
+    ctx.globalAlpha = Math.max(0, r.alpha);
+    ctx.strokeStyle = r.color;
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, Math.PI * 2); ctx.stroke();
+  }
+  ctx.globalAlpha = 1;
+
+  // slingshot / grab preview
+  if (drag) {
+    ctx.strokeStyle = "#ffffff";
+    ctx.fillStyle = "#ffffff";
+    if (drag.type === "spawn") {
+      ctx.globalAlpha = 0.85;
+      ctx.setLineDash([6, 6]); ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.moveTo(drag.sx, drag.sy); ctx.lineTo(drag.x, drag.y); ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.globalAlpha = 0.5;
+      ctx.beginPath(); ctx.arc(drag.sx, drag.sy, 12, 0, Math.PI * 2); ctx.fill();
+      ctx.globalAlpha = 1;
+    } else if (drag.body) {
+      ctx.globalAlpha = 0.8;
+      ctx.lineWidth = 2;
+      ctx.beginPath(); ctx.arc(drag.body.x, drag.body.y, drag.body.r + 6, 0, Math.PI * 2); ctx.stroke();
+      ctx.globalAlpha = 1;
+    }
+  }
+}
+
+function loop(now) {
+  step();
+  draw(now);
+  fpsFrames++;
+  if (now - lastFpsT >= 500) {
+    fps = Math.round(fpsFrames * 1000 / (now - lastFpsT));
+    fpsFrames = 0; lastFpsT = now;
+    statsEl.textContent = bodies.length + " planets · " + particles.length + " particles · " + fps + " fps";
+  }
+  requestAnimationFrame(loop);
+}
+
+// ---------- pointer: works identically for mouse, touch and pen ----------
+function posOf(e) {
+  const rect = canvas.getBoundingClientRect();
+  return { x: e.clientX - rect.left, y: e.clientY - rect.top };
+}
+function bodyAt(p) {
+  let best = null, bestD = Infinity;
+  for (const b of bodies) {
+    const d = (b.x - p.x) * (b.x - p.x) + (b.y - p.y) * (b.y - p.y);
+    const rr = b.r + 12;
+    if (d < rr * rr && d < bestD) { best = b; bestD = d; }
+  }
+  return best;
+}
+function clampSpeed(vx, vy, max) {
+  const s = Math.hypot(vx, vy);
+  if (s > max) { vx = vx / s * max; vy = vy / s * max; }
+  return { vx, vy };
+}
+
+canvas.addEventListener("pointerdown", e => {
+  canvas.setPointerCapture(e.pointerId);
+  const p = posOf(e);
+  const b = bodyAt(p);
+  if (b) {
+    drag = { type: "grab", body: b, pts: [{ x: p.x, y: p.y, t: performance.now() }] };
+    b.vx = 0; b.vy = 0;
+  } else {
+    drag = { type: "spawn", sx: p.x, sy: p.y, x: p.x, y: p.y };
+  }
+  canvas.style.cursor = "grabbing";
+});
+
+canvas.addEventListener("pointermove", e => {
+  if (!drag) return;
+  const p = posOf(e);
+  if (drag.type === "spawn") { drag.x = p.x; drag.y = p.y; }
+  else if (drag.body) {
+    drag.body.x += (p.x - drag.body.x) * 0.55;
+    drag.body.y += (p.y - drag.body.y) * 0.55;
+    drag.body.trail.length = 0;
+    drag.pts.push({ x: p.x, y: p.y, t: performance.now() });
+    while (drag.pts.length > 2 && performance.now() - drag.pts[0].t > 120) drag.pts.shift();
+  }
+});
+
+function endDrag() {
+  if (!drag) return;
+  if (drag.type === "spawn") {
+    const dx = drag.x - drag.sx, dy = drag.y - drag.sy;
+    const dist = Math.hypot(dx, dy);
+    let vx = 0, vy = 0;
+    if (dist > 6) { const v = clampSpeed(dx * 0.06, dy * 0.06, 16); vx = v.vx; vy = v.vy; }
+    spawn(drag.sx, drag.sy, vx, vy, 9 + Math.min(8, dist * 0.03) + rand(0, 3));
+    burst(drag.sx, drag.sy, "#ffffff", 8, 2);
+  } else if (drag.body && drag.pts.length > 1) {
+    const first = drag.pts[0], last = drag.pts[drag.pts.length - 1];
+    const frames = Math.max(1, (last.t - first.t) / 16.7);
+    const v = clampSpeed((last.x - first.x) / frames * 0.55, (last.y - first.y) / frames * 0.55, 18);
+    drag.body.vx = v.vx; drag.body.vy = v.vy;
+  }
+  drag = null;
+  canvas.style.cursor = "crosshair";
+}
+canvas.addEventListener("pointerup", endDrag);
+canvas.addEventListener("pointercancel", endDrag);
+
+// ---------- controls ----------
+const btnPause = document.getElementById("btnPause");
+function togglePause() {
+  paused = !paused;
+  btnPause.textContent = paused ? "▶ Play" : "⏸ Pause";
+  btnPause.setAttribute("aria-pressed", String(paused));
+}
+document.getElementById("btnBang").addEventListener("click", bigBang);
+document.getElementById("btnSolar").addEventListener("click", solarSystem);
+document.getElementById("btnClear").addEventListener("click", clearAll);
+btnPause.addEventListener("click", togglePause);
+const btnTrails = document.getElementById("btnTrails");
+btnTrails.addEventListener("click", () => {
+  trailsOn = !trailsOn;
+  btnTrails.classList.toggle("off", !trailsOn);
+  btnTrails.setAttribute("aria-pressed", String(trailsOn));
+  if (!trailsOn) for (const b of bodies) b.trail.length = 0;
+});
+
+const gravityRange = document.getElementById("gravityRange");
+const gravityVal = document.getElementById("gravityVal");
+gravityRange.addEventListener("input", () => {
+  gravityScale = gravityRange.value / 100;
+  gravityVal.textContent = gravityRange.value + "%";
+});
+
+window.addEventListener("keydown", e => {
+  if (e.code === "Space" && e.target === document.body) { e.preventDefault(); togglePause(); }
+  else if (e.code === "KeyB") bigBang();
+  else if (e.code === "KeyS") solarSystem();
+  else if (e.code === "KeyC") clearAll();
+});
+
+// ---------- go ----------
+resize();
+solarSystem(); // alive the instant it opens
+requestAnimationFrame(loop);
+</script>
+</body>
+</html>
