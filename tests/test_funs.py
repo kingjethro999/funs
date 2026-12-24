@@ -183,6 +183,63 @@ class AgentTests(unittest.TestCase):
             self.assertEqual(final, "done reading")
 
 
+class RaycastTests(unittest.TestCase):
+    def test_cast_ray_known_distance(self):
+        grid = ["###", "# #", "###"]
+        perp, side, cx, cy = funs.cast_ray(grid, 1.5, 1.5, 1, 0, 1, 0)
+        self.assertAlmostEqual(perp, 0.5)
+        self.assertEqual((cx, cy), (2, 1))
+        perp, side, cx, cy = funs.cast_ray(grid, 1.5, 1.5, 0, -1, 0, -1)
+        self.assertAlmostEqual(perp, 0.5)
+        self.assertEqual((cx, cy), (1, 0))
+
+    def test_all_levels_parse(self):
+        for lines in funs.FPS_MAPS:
+            grid, start, exit_pos, orbs, enemies = funs.parse_level(lines)
+            self.assertIsNotNone(exit_pos)
+            self.assertTrue(orbs)
+            self.assertTrue(enemies)
+            self.assertTrue(all(c in "#D" for c in grid[0]))
+            self.assertTrue(all(c in "#D" for c in grid[-1]))
+
+    def test_movement_blocked_by_wall(self):
+        g = funs.RaycastGame()
+        g.px, g.py = 1.5, 1.5
+        for _ in range(50):
+            g.step(0.055, forward=-1)  # backwards into the west wall
+        self.assertGreaterEqual(g.px, 1.2)
+
+    def test_orb_scoring_and_exit_advance(self):
+        g = funs.RaycastGame()
+        g.orbs = [(g.px, g.py)]
+        before = g.score
+        g.step(0.01)
+        self.assertEqual(g.score, before + 25)
+        g.orbs = []
+        g.px, g.py = g.exit_pos[0] + 0.5, g.exit_pos[1] + 0.5
+        g.step(0.01)
+        self.assertEqual(g.level, 1)
+
+    def test_fire_kills_enemy_in_front(self):
+        g = funs.RaycastGame()
+        g.enemies = [{"x": g.px + 2, "y": g.py, "hp": 1, "cool": 0.0}]
+        self.assertIsNotNone(g.fire())
+        self.assertEqual(g.enemies, [])
+        self.assertGreaterEqual(g.score, 50)
+
+    def test_enemy_damages_adjacent_player(self):
+        g = funs.RaycastGame()
+        g.enemies = [{"x": g.px + 0.5, "y": g.py, "hp": 2, "cool": 0.0}]
+        g.step(0.01)
+        self.assertLess(g.hp, 100)
+
+    def test_render_contains_hud_and_minimap(self):
+        frame = funs.render_fps_frame(funs.RaycastGame(), 80, 24)
+        self.assertIn("RAYCASTER", frame)
+        self.assertIn("level=1/3", frame)
+        self.assertIn("P", frame)
+
+
 class LlmConfigTests(unittest.TestCase):
     def test_keyless_local_default(self):
         with cleared_llm_env():
