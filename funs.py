@@ -19,6 +19,8 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import random
+import time
 import platform
 import re
 import shutil
@@ -532,6 +534,159 @@ def cmd_agent(args) -> int:
 
 
 # ---------------------------------------------------------------------------
+# game — terminal Snake. Pure logic (SnakeGame) + thin terminal shells,
+# so the game itself is testable on any OS, tty or not.
+# ---------------------------------------------------------------------------
+
+class SnakeGame:
+    def __init__(self, width=36, height=18, seed=None):
+        self.width = width
+        self.height = height
+        self.rng = random.Random(seed)
+        cx, cy = width // 2, height // 2
+        self.snake = [(cx, cy), (cx - 1, cy), (cx - 2, cy)]
+        self.direction = (1, 0)
+        self.pending = None
+        self.score = 0
+        self.alive = True
+        self.won = False
+        self.food = None
+        self.place_food()
+
+    def place_food(self):
+        body = set(self.snake)
+        empty = [(x, y) for x in range(self.width) for y in range(self.height)
+                 if (x, y) not in body]
+        if not empty:
+            self.food = None
+            self.won = True
+            return
+        self.food = self.rng.choice(empty)
+
+    def set_direction(self, dx, dy):
+        # ignore reversing into yourself
+        if (dx, dy) != (-self.direction[0], -self.direction[1]):
+            self.pending = (dx, dy)
+
+    def step(self):
+        if not self.alive or self.won:
+            return
+        if self.pending is not None:
+            self.direction = self.pending
+            self.pending = None
+        dx, dy = self.direction
+        hx, hy = self.snake[0]
+        nx, ny = hx + dx, hy + dy
+        if not (0 <= nx < self.width and 0 <= ny < self.height):
+            self.alive = False
+            return
+        eating = (nx, ny) == self.food
+        body = self.snake if eating else self.snake[1:]  # tail moves away
+        if (nx, ny) in body:
+            self.alive = False
+            return
+        self.snake.insert(0, (nx, ny))
+        if eating:
+            self.score += 10
+            self.place_food()
+        else:
+            self.snake.pop()
+
+
+def render_frame(game: SnakeGame) -> str:
+    grid = [[" "] * game.width for _ in range(game.height)]
+    if game.food is not None:
+        grid[game.food[1]][game.food[0]] = "*"
+    for i, (x, y) in enumerate(game.snake):
+        grid[y][x] = "@" if i == 0 else "o"
+    border = "+" + "-" * game.width + "+"
+    lines = [f" SNAKE  score={game.score}  WASD/arrows to steer, q to quit", border]
+    lines += ["|" + "".join(row) + "|" for row in grid]
+    lines.append(border)
+    if not game.alive:
+        lines.append(f" GAME OVER — final score {game.score}")
+    elif game.won:
+        lines.append(" YOU FILLED THE BOARD — legend!")
+    return "\r\n".join(lines)
+
+
+_KEYS = {
+    "w": (0, -1), "s": (0, 1), "a": (-1, 0), "d": (1, 0),
+    "up": (0, -1), "down": (0, 1), "left": (-1, 0), "right": (1, 0),
+}
+
+
+def _game_unix(game: SnakeGame) -> int:
+    import select
+    import termios
+    import tty
+
+    fd = sys.stdin.fileno()
+    old = termios.tcgetattr(fd)
+    out = sys.stdout
+    try:
+        tty.setcbreak(fd)
+        out.write("\x1b[?25l\x1b[2J")  # hide cursor, clear
+        out.flush()
+        while game.alive and not game.won:
+            delay = max(0.05, 0.14 - game.score * 0.001)
+            ready, _, _ = select.select([sys.stdin], [], [], delay)
+            if ready:
+                data = os.read(fd, 32).decode("utf-8", "ignore")
+                if "q" in data:
+                    break
+                if "\x1b[A" in data: game.set_direction(*_KEYS["up"])
+                elif "\x1b[B" in data: game.set_direction(*_KEYS["down"])
+                elif "\x1b[C" in data: game.set_direction(*_KEYS["right"])
+                elif "\x1b[D" in data: game.set_direction(*_KEYS["left"])
+                else:
+                    for ch in data.lower():
+                        if ch in _KEYS:
+                            game.set_direction(*_KEYS[ch])
+            game.step()
+            out.write("\x1b[H" + render_frame(game))
+            out.flush()
+        out.write("\x1b[H" + render_frame(game) + "\r\n")
+        out.flush()
+    finally:
+        termios.tcsetattr(fd, termios.TCSADRAIN, old)
+        out.write("\x1b[?25h")  # show cursor again
+        out.flush()
+    return 0
+
+
+def _game_windows(game: SnakeGame) -> int:
+    import msvcrt
+
+    while game.alive and not game.won:
+        delay = max(0.05, 0.14 - game.score * 0.001)
+        deadline = time.monotonic() + delay
+        while time.monotonic() < deadline:
+            if msvcrt.kbhit():
+                ch = msvcrt.getwch().lower()
+                if ch == "q":
+                    return 0
+                if ch in ("w", "s", "a", "d"):
+                    game.set_direction(*_KEYS[ch])
+                break
+            time.sleep(0.01)
+        game.step()
+        print("\x1b[2J\x1b[H" + render_frame(game).replace("\r\n", "\n"), end="", flush=True)
+    print()
+    return 0
+
+
+def cmd_game(args) -> int:
+    if not sys.stdin.isatty():
+        print("game needs a real terminal — run it interactively (not piped).")
+        return 2
+    game = SnakeGame(width=args.width, height=args.height)
+    if sys.platform.startswith("win"):
+        return _game_windows(game)
+    return _game_unix(game)
+
+
+# ---------------------------------------------------------------------------
 # Interactive menu + entry point
 # ---------------------------------------------------------------------------
 
@@ -541,7 +696,8 @@ def interactive_menu() -> int:
         print("  1  doctor   index this machine")
         print("  2  agent    confirmed tool loop (bring your own endpoint)")
         print("  3  commit   one atomic git commit")
-        print("  4  web      Pocket Universe game (localhost)")
+        print("  4  game     terminal Snake")
+        print("  5  web      Pocket Universe game (localhost)")
         print("  0  quit")
         try:
             choice = input("choose: ").strip()
@@ -565,6 +721,11 @@ def interactive_menu() -> int:
             if paths and msg:
                 atomic_commit(paths, msg, Path.cwd())
         elif choice == "4":
+            class _G:
+                width = 36
+                height = 18
+            cmd_game(_G())
+        elif choice == "5":
             cmd_web(8765, True)
         else:
             print("unknown choice")
@@ -594,6 +755,10 @@ def build_parser() -> argparse.ArgumentParser:
     p_com.add_argument("--allow-secrets", action="store_true",
                        help="allow .env/key files (otherwise refused)")
 
+    p_game = sub.add_parser("game", help="play terminal Snake")
+    p_game.add_argument("--width", type=int, default=36)
+    p_game.add_argument("--height", type=int, default=18)
+
     p_web = sub.add_parser("web", help="serve the Pocket Universe game on localhost")
     p_web.add_argument("--port", type=int, default=8765)
     p_web.add_argument("--open", action="store_true", help="open the browser")
@@ -608,6 +773,8 @@ def main(argv=None) -> int:
         return cmd_agent(args)
     if args.command == "commit":
         return cmd_commit(args)
+    if args.command == "game":
+        return cmd_game(args)
     if args.command == "web":
         return cmd_web(args.port, args.open)
     return interactive_menu()
