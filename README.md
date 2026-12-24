@@ -13,6 +13,7 @@ any OS.
 python3 funs.py            # interactive menu
 python3 funs.py doctor     # index this machine (secrets never printed)
 python3 funs.py game       # terminal Snake
+python3 funs.py fps        # raycast FPS: 3 levels, enemies, minimap, shooting
 python3 funs.py web --open # Pocket Universe in your browser (127.0.0.1 only)
 ```
 
@@ -82,6 +83,7 @@ funs agent "summarise this repo and list the riskiest file"
 funs commit README.md -m "docs(readme): explain the thing"   # asks first
 funs commit funs.py -m "feat(cli): one atomic change" -y     # no prompt
 funs game                   # terminal Snake (WASD/arrows, q quits)
+funs fps                    # raycaster FPS (WASD move, arrows/E turn, SPACE fire)
 funs web --open             # Pocket Universe gravity toy, localhost only
 ```
 
@@ -126,7 +128,10 @@ built with it, one atomic commit per logical change.
 ### `game` and `web` — the fun part
 
 `funs game` is terminal Snake with pure, tested logic (`SnakeGame`) behind a
-thin terminal shell. `funs web` serves the Pocket Universe gravity toy
+thin terminal shell. `funs fps` is a Wolfenstein-style raycaster (DDA `cast_ray`,
+3 maze levels, wandering enemies you shoot with SPACE, orbs that unlock the exit,
+live minimap) — the engine core is pure functions, so it is unit-tested without a
+terminal. `funs web` serves the Pocket Universe gravity toy
 (`index.html`, also openable directly as a file) bound to `127.0.0.1` only:
 drag empty space to fling a planet, drag a planet to throw it, or hit
 **Big Bang**. Keys: `B` big bang, `S` solar system, `C` clear, `Space` pause.
@@ -148,7 +153,7 @@ drag empty space to fling a planet, drag a planet to throw it, or hit
 ## Development
 
 ```sh
-python3 -m unittest discover -s tests -v   # 19 tests, stdlib unittest
+python3 -m unittest discover -s tests -v   # 26 tests, stdlib unittest
 python3 funs.py doctor
 ```
 
