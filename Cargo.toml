@@ -1,0 +1,16 @@
+[package]
+name = "funs"
+version = "0.1.0"
+edition = "2021"
+description = "F.U.N.S. — Fast, Universal, Native, Secure: a tiny Rust agentic/ops harness. Doctor, project scanner, confirmed test+commit actions, hash-chained audit log, TUI dashboard. Std-only, zero dependencies."
+license = "MIT"
+authors = ["King Jethro"]
+keywords = ["cli", "tui", "agent-harness", "cross-platform", "devops"]
+categories = ["command-line-utilities"]
+
+[[bin]]
+name = "funs"
+path = "src/main.rs"
+
+[profile.release]
+lto = true
