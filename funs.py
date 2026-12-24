@@ -24,6 +24,8 @@ import re
 import shutil
 import subprocess
 import sys
+import urllib.error
+import urllib.request
 import webbrowser
 from pathlib import Path
 
@@ -311,6 +313,225 @@ def cmd_web(port: int, open_browser: bool) -> int:
 
 
 # ---------------------------------------------------------------------------
+# agent — a small confirmed tool loop over any OpenAI-compatible endpoint.
+# Deliberately NOT a rival to Codex/OpenCode/Hermes (see variants/core):
+# capability is traded for a harness you can read in minutes — read tools are
+# free, every write/exec/commit waits for your yes, everything is jailed to
+# the workspace, and secrets are redacted from anything the model sees.
+# ---------------------------------------------------------------------------
+
+SYSTEM_PROMPT = (
+    "You are the F.U.N.S. agent, a careful coding assistant inside a local workspace. "
+    "Rules: only use the provided tools; paths stay inside the workspace; "
+    "make exactly one logical change at a time and commit it atomically with "
+    "the atomic_commit tool and a conventional message like 'feat(scope): ...'; "
+    "never commit .env or key files; prefer reading before writing; "
+    "keep the final answer to a short summary of what changed."
+)
+
+TOOLS = [
+    {"type": "function", "function": {
+        "name": "list_dir",
+        "description": "List files in a directory inside the workspace.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string", "description": "Directory, default '.'"}},
+            "required": []}}},
+    {"type": "function", "function": {
+        "name": "read_file",
+        "description": "Read a text file inside the workspace (max 32KB shown).",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}}, "required": ["path"]}}},
+    {"type": "function", "function": {
+        "name": "write_file",
+        "description": "Write a text file inside the workspace. Asks the user first.",
+        "parameters": {"type": "object", "properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}},
+            "required": ["path", "content"]}}},
+    {"type": "function", "function": {
+        "name": "git",
+        "description": "Read-only git: status, log, diff or show. Args like ['status','--short'].",
+        "parameters": {"type": "object", "properties": {
+            "args": {"type": "array", "items": {"type": "string"}}},
+            "required": ["args"]}}},
+    {"type": "function", "function": {
+        "name": "atomic_commit",
+        "description": "Commit only these paths as one atomic change. Asks the user first.",
+        "parameters": {"type": "object", "properties": {
+            "paths": {"type": "array", "items": {"type": "string"}},
+            "message": {"type": "string"}},
+            "required": ["paths", "message"]}}},
+]
+
+GIT_READONLY = {"status", "log", "diff", "show"}
+
+
+def llm_config() -> dict:
+    """Resolve endpoint/key/model from env. Keys are picked by name only."""
+    base = os.environ.get("FUN_BASE_URL", "").rstrip("/")
+    model = os.environ.get("FUN_MODEL", "")
+    key = ""
+    for name in ("FUN_API_KEY", "OPENAI_API_KEY", "CODEX_GATEWAY_API_KEY", "FREE_LLM_API_KEY"):
+        if os.environ.get(name):
+            key = os.environ[name]
+            break
+    if not base and not key:
+        # Keyless local default: Ollama's OpenAI-compatible API.
+        return {"base": "http://127.0.0.1:11434/v1", "key": "",
+                "model": model or "llama3.1"}
+    if key and not base:
+        if os.environ.get("OPENAI_API_KEY") or os.environ.get("FUN_API_KEY"):
+            base = "https://api.openai.com/v1"
+        else:
+            raise ValueError(
+                "a gateway API key is set but FUN_BASE_URL is not. "
+                "Set FUN_BASE_URL to your endpoint (e.g. https://gateway.example/v1) "
+                "and FUN_MODEL to a model it serves."
+            )
+    if base and not model:
+        raise ValueError("FUN_MODEL is not set. Set it to a model your endpoint serves.")
+    return {"base": base, "key": key, "model": model}
+
+
+def dispatch_tool(name, args, workspace: Path, *, yes=False, confirm=None) -> str:
+    """Run one agent tool. Write/commit tools need confirmation unless yes."""
+    if confirm is None:
+        confirm = ask
+    args = args if isinstance(args, dict) else {}
+    try:
+        if name == "list_dir":
+            target = safe_path(workspace, str(args.get("path") or "."))
+            if not target.is_dir():
+                return f"error: not a directory: {args.get('path')}"
+            names = sorted(p.name + ("/" if p.is_dir() else "")
+                           for p in target.iterdir() if p.name != ".git")
+            return redact("\n".join(names[:200]) or "(empty)")
+        if name == "read_file":
+            target = safe_path(workspace, str(args.get("path") or ""))
+            if not target.is_file():
+                return f"error: no such file: {args.get('path')}"
+            raw = target.read_bytes()[:32768]
+            try:
+                text = raw.decode("utf-8")
+            except UnicodeDecodeError:
+                return "[binary file — contents not shown]"
+            return redact(text)
+        if name == "write_file":
+            rel = str(args.get("path") or "")
+            content = str(args.get("content") or "")
+            target = safe_path(workspace, rel)
+            if not yes and not confirm(f"agent wants to WRITE {rel} ({len(content)} chars). Allow? [y/N] "):
+                return "DENIED by the user. Do not retry this write."
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(content, encoding="utf-8")
+            return f"wrote {rel} ({len(content.encode('utf-8'))} bytes)"
+        if name == "git":
+            argv = [str(a) for a in (args.get("args") or [])]
+            if not argv or argv[0] not in GIT_READONLY:
+                return "error: only read-only git is allowed: status, log, diff, show"
+            p = run_cmd(["git", *argv], cwd=workspace)
+            return redact((p.stdout + p.stderr).strip()[:8000] or "(no output)")
+        if name == "atomic_commit":
+            paths = [str(x) for x in (args.get("paths") or [])]
+            message = str(args.get("message") or "")
+            if not yes and not confirm(f"agent wants to COMMIT {paths} as {message!r}. Allow? [y/N] "):
+                return "DENIED by the user. Do not retry this commit."
+            result = atomic_commit(paths, message, workspace, yes=True)
+            return f"committed: {result['commit']} files={result['files']}"
+        return f"error: unknown tool {name!r}"
+    except Exception as exc:  # tool errors go back to the model, redacted
+        return redact(f"error: {exc}")[:2000]
+
+
+def make_transport(config: dict):
+    """Real transport: POST {base}/chat/completions via stdlib urllib."""
+    def transport(messages):
+        payload = {"model": config["model"], "messages": messages,
+                   "tools": TOOLS, "tool_choice": "auto"}
+        headers = {"Content-Type": "application/json"}
+        if config["key"]:
+            headers["Authorization"] = f"Bearer {config['key']}"
+        req = urllib.request.Request(
+            config["base"] + "/chat/completions",
+            data=json.dumps(payload).encode("utf-8"), headers=headers, method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.load(resp)
+        return data["choices"][0]["message"]
+    return transport
+
+
+def run_agent(task, transport, workspace: Path, *, yes=False, confirm=None,
+              max_steps=8, verbose=True) -> str:
+    if confirm is None:
+        confirm = ask
+    messages = [{"role": "system", "content": SYSTEM_PROMPT},
+                {"role": "user", "content": task}]
+    for _ in range(max_steps):
+        msg = transport(messages)
+        content = msg.get("content") or ""
+        tool_calls = msg.get("tool_calls") or []
+        if not tool_calls:
+            return content.strip() or "(model returned nothing)"
+        if content.strip() and verbose:
+            print(content.strip())
+        messages.append({"role": "assistant", "content": content, "tool_calls": tool_calls})
+        for call in tool_calls:
+            fn = call.get("function") or {}
+            name = fn.get("name") or ""
+            try:
+                targs = json.loads(fn.get("arguments") or "{}")
+            except (ValueError, TypeError):
+                targs = {}
+                result = "error: tool arguments were not valid JSON"
+                messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                                   "content": result})
+                continue
+            if verbose:
+                print(f"  -> {name}({redact(json.dumps(targs))[:300]})")
+            result = dispatch_tool(name, targs, workspace, yes=yes, confirm=confirm)
+            if verbose:
+                print("     " + redact(result[:400]).replace("\n", "\n     "))
+            messages.append({"role": "tool", "tool_call_id": call.get("id", ""),
+                               "content": result})
+    return "(stopped: max steps reached — ask again to continue)"
+
+
+def cmd_agent(args) -> int:
+    workspace = Path.cwd()
+    try:
+        config = llm_config()
+    except ValueError as exc:
+        print(f"agent: {exc}", file=sys.stderr)
+        return 2
+    task = args.task
+    if not task:
+        try:
+            task = input("task for the agent: ").strip()
+        except EOFError:
+            return 2
+    if not task:
+        print("agent: empty task", file=sys.stderr)
+        return 2
+    print(f"agent -> {config['base']}  model={config['model']}  "
+          f"key={'set (hidden)' if config['key'] else 'none (local)'}")
+    try:
+        final = run_agent(task, make_transport(config), workspace,
+                          yes=args.yes, max_steps=args.max_steps)
+    except (urllib.error.URLError, urllib.error.HTTPError, KeyError,
+            ValueError, TimeoutError) as exc:
+        detail = ""
+        if isinstance(exc, urllib.error.HTTPError):
+            try:
+                detail = redact(exc.read().decode("utf-8", "replace")[:500])
+            except Exception:
+                pass
+        print(f"agent: model call failed: {redact(str(exc))} {detail}".strip(), file=sys.stderr)
+        return 2
+    print(final)
+    return 0
+
+
+# ---------------------------------------------------------------------------
 # Interactive menu + entry point
 # ---------------------------------------------------------------------------
 
@@ -318,8 +539,9 @@ def interactive_menu() -> int:
     while True:
         print("\nF.U.N.S. — Fast · Universal · Native · Secure")
         print("  1  doctor   index this machine")
-        print("  2  commit   one atomic git commit")
-        print("  3  web      Pocket Universe game (localhost)")
+        print("  2  agent    confirmed tool loop (bring your own endpoint)")
+        print("  3  commit   one atomic git commit")
+        print("  4  web      Pocket Universe game (localhost)")
         print("  0  quit")
         try:
             choice = input("choose: ").strip()
@@ -330,12 +552,19 @@ def interactive_menu() -> int:
         elif choice == "1":
             cmd_doctor(False)
         elif choice == "2":
+            task = input("task for the agent: ").strip()
+            if task:
+                class _A:  # minimal stand-in for argparse namespace
+                    pass
+                a = _A(); a.task = task; a.yes = False; a.max_steps = 8
+                cmd_agent(a)
+        elif choice == "3":
             raw = input("paths (comma separated): ").strip()
             paths = [p.strip() for p in raw.split(",") if p.strip()]
             msg = input("commit message: ").strip()
             if paths and msg:
                 atomic_commit(paths, msg, Path.cwd())
-        elif choice == "3":
+        elif choice == "4":
             cmd_web(8765, True)
         else:
             print("unknown choice")
@@ -350,6 +579,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_doc = sub.add_parser("doctor", help="index platform, toolchains, env names, repo")
     p_doc.add_argument("--json", action="store_true", help="machine-readable output")
+
+    p_agt = sub.add_parser("agent", help="confirmed, workspace-jailed agent loop (own endpoint)")
+    p_agt.add_argument("task", nargs="?", help="what to ask the agent to do")
+    p_agt.add_argument("-y", "--yes", action="store_true",
+                       help="auto-approve writes/commits (default: ask every time)")
+    p_agt.add_argument("--max-steps", type=int, default=8)
 
     p_com = sub.add_parser("commit", help="stage only the named paths and commit just those")
     p_com.add_argument("paths", nargs="+", help="one logical change: files to commit")
@@ -369,6 +604,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if args.command == "doctor":
         return cmd_doctor(args.json)
+    if args.command == "agent":
+        return cmd_agent(args)
     if args.command == "commit":
         return cmd_commit(args)
     if args.command == "web":
